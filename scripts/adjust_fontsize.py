@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PPTX スライドXMLのテキスト抽出とフォントサイズ自動調整ツール。
+PPTX スライドXMLのテキスト抽出・翻訳適用・フォントサイズ自動調整ツール。
 
 Usage:
   # スライドからテキストフレーム情報を抽出（翻訳前）
@@ -9,7 +9,7 @@ Usage:
   # 全スライドのテキストをJSONとして出力（翻訳データ準備）
   python adjust_fontsize.py extract-all unpacked/
 
-  # 翻訳済みJSONを元にフォントサイズを調整してXMLを更新
+  # 翻訳済みJSONを元にテキストを置換し、フォントサイズを調整してXMLを更新
   python adjust_fontsize.py adjust unpacked/ppt/slides/slide1.xml translations.json
 
   # 全スライドを一括処理
@@ -212,55 +212,130 @@ def calculate_scale_factor(
     return max(scale, 0.65)
 
 
+def _replace_para_text(para_xml: str, new_text: str, scale: float, runs: list[dict]) -> str:
+    """
+    段落XMLのrunを翻訳テキストに置き換え、フォントサイズを調整する。
+
+    OOXML仕様に従い、<a:r> は <a:endParaRPr> の前に挿入する。
+    """
+    # 最初のrunからrPrを取得（書式を引き継ぐ）
+    first_run_match = re.search(r'<a:r\b[^>]*>.*?</a:r>', para_xml, re.DOTALL)
+    if not first_run_match:
+        return para_xml
+    first_run = first_run_match.group()
+    rpr_match = re.search(r'(<a:rPr\b[^>]*/?>(?:.*?</a:rPr>)?)', first_run, re.DOTALL)
+    rpr = rpr_match.group(1) if rpr_match else ""
+
+    # フォントサイズを縮小する場合はrPrのsz属性を更新
+    if scale < 0.98 and rpr and runs:
+        for run in runs:
+            new_sz = max(int(run["sz"] * scale), int(run["sz"] * 0.65))
+            rpr = rpr.replace(f'sz="{run["sz"]}"', f'sz="{new_sz}"', 1)
+
+    escaped = new_text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    new_run = (
+        f'<a:r>{rpr}<a:t xml:space="preserve">{escaped}</a:t></a:r>'
+        if rpr else
+        f'<a:r><a:t xml:space="preserve">{escaped}</a:t></a:r>'
+    )
+
+    # 既存の全runを削除
+    result = re.sub(r'<a:r\b[^>]*>.*?</a:r>', '', para_xml, flags=re.DOTALL)
+
+    # <a:endParaRPr>の前に挿入（なければ</a:p>の前）— OOXML仕様の正しい順序
+    if '<a:endParaRPr' in result:
+        result = re.sub(r'(<a:endParaRPr)', new_run + r'\1', result, count=1)
+    else:
+        result = result.replace('</a:p>', new_run + '</a:p>', 1)
+
+    return result
+
+
 def adjust_slide_xml(slide_xml_path: Path, translations: dict[str, str]) -> None:
     """
     スライドXMLのテキストを翻訳済みテキストに置き換え、
     必要に応じてフォントサイズを調整する。
 
     translations: {"shape_id|paragraph_index": "翻訳済みテキスト", ...}
+
+    処理の流れ:
+    1. テキスト置換: 各段落のrunを翻訳テキストで置き換える
+       - 複数runは1つにまとめ、最初のrunの書式(rPr)を引き継ぐ
+       - <a:r> は <a:endParaRPr> の前に挿入（OOXML仕様）
+    2. フォントサイズ調整: 翻訳後テキストがはみ出す場合に縮小
     """
     frames = extract_text_frames(slide_xml_path)
     content = slide_xml_path.read_text(encoding="utf-8")
 
+    # (shape_id, para_idx) -> (frame, para) のルックアップ
+    frame_para_lookup: dict[tuple[str, int], tuple[dict, dict]] = {}
     for frame in frames:
-        shape_id = frame["shape_id"]
-        autofit = frame["autofit"]
-
-        # spAutoFit（ボックスが自動拡張）なら調整不要
-        if autofit == "spAutoFit":
-            continue
-
         for para_idx, para in enumerate(frame["paragraphs"]):
-            key = f"{shape_id}|{para_idx}"
+            frame_para_lookup[(frame["shape_id"], para_idx)] = (frame, para)
+
+    # --- パス1: テキスト置換 ---
+    sp_pattern = re.compile(r'(<p:sp\b[^>]*>.*?</p:sp>)', re.DOTALL)
+
+    def replace_sp(m: re.Match) -> str:
+        sp_xml = m.group(1)
+        if '<p:txBody>' not in sp_xml:
+            return sp_xml
+        nvsp_id = re.search(r'<p:cNvPr\s[^>]*id="(\d+)"', sp_xml)
+        if not nvsp_id:
+            return sp_xml
+        shape_id = nvsp_id.group(1)
+
+        para_pattern = re.compile(r'(<a:p\b[^>]*>.*?</a:p>)', re.DOTALL)
+        para_run_idx = 0  # runsがある段落のみカウント（extract_text_framesと同じ）
+
+        def replace_para(pm: re.Match) -> str:
+            nonlocal para_run_idx
+            para_xml = pm.group(1)
+            if not re.search(r'<a:r\b', para_xml):
+                return para_xml  # 空段落はスキップ・インデックスも増やさない
+
+            key = f"{shape_id}|{para_run_idx}"
+            para_run_idx += 1
+
             if key not in translations:
-                continue
+                return para_xml
 
-            original_text = " ".join(r["text"] for r in para["runs"])
-            translated_text = translations[key]
+            new_text = translations[key]
+            if not new_text.strip():
+                return para_xml
 
-            if not original_text.strip() or not translated_text.strip():
-                continue
+            fp = frame_para_lookup.get((shape_id, para_run_idx - 1))
+            if fp:
+                frame, para = fp
+                autofit = frame["autofit"]
+                orig_text = " ".join(r["text"] for r in para["runs"])
+                font_size_pt = max((r["sz"] for r in para["runs"]), default=1800) / 100.0
+                if autofit != "spAutoFit":
+                    scale = calculate_scale_factor(
+                        original_text=orig_text,
+                        translated_text=new_text,
+                        box_width_emu=frame["box_width_emu"],
+                        box_height_emu=frame["box_height_emu"],
+                        font_size_pt=font_size_pt,
+                    )
+                    if scale < 0.98:
+                        print(
+                            f"  Shape {shape_id} para {para_run_idx - 1}: "
+                            f"フォントサイズを {scale:.0%} に縮小",
+                            file=sys.stderr,
+                        )
+                else:
+                    scale = 1.0
+                runs = para["runs"]
+            else:
+                scale = 1.0
+                runs = []
 
-            # 代表フォントサイズ（段落内の最大値）
-            EMU_PER_PT = 12700
-            font_size_pt = max((r["sz"] for r in para["runs"]), default=1800) / 100.0
+            return _replace_para_text(para_xml, new_text, scale, runs)
 
-            scale = calculate_scale_factor(
-                original_text=original_text,
-                translated_text=translated_text,
-                box_width_emu=frame["box_width_emu"],
-                box_height_emu=frame["box_height_emu"],
-                font_size_pt=font_size_pt,
-            )
+        return para_pattern.sub(replace_para, sp_xml)
 
-            if scale < 0.98:
-                print(f"  Shape {shape_id} para {para_idx}: フォントサイズを {scale:.0%} に縮小", file=sys.stderr)
-                for run in para["runs"]:
-                    new_sz = max(int(run["sz"] * scale), int(run["sz"] * 0.65))
-                    # XML内のsz値を更新（対象runのテキストで特定）
-                    old_sz_str = f'sz="{run["sz"]}"'
-                    new_sz_str = f'sz="{new_sz}"'
-                    content = content.replace(old_sz_str, new_sz_str, 1)
+    content = sp_pattern.sub(replace_sp, content)
 
     slide_xml_path.write_text(content, encoding="utf-8")
     print(f"更新: {slide_xml_path}", file=sys.stderr)
